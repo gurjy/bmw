@@ -11,6 +11,8 @@
 
 #include "matdata.h"
 
+typedef enum { CAM_ORBITAL = 0, CAM_FOLLOW = 1, CAM_FREE = 2 } CamMode;
+
 // Vernici (tasti 1-5) - applicate solo al materiale carrozzeria (mat 0)
 static const Color PAINT_OPTS[5] = {
     { 25,  25,  28, 255 },  // 1: Nero Carbonio
@@ -183,62 +185,168 @@ int main(void)
     for (int i = 0; i < model.materialCount; i++)
         model.materials[i].shader = shader;
 
-    // Bounding box per centrare la camera sull'auto
+    // Bounding box per centrare l'auto
     BoundingBox box = GetModelBoundingBox(model);
-    Vector3 c = { (box.min.x+box.max.x)*0.5f, box.min.y, (box.min.z+box.max.z)*0.5f };
+    Vector3 modelCenter = { (box.min.x+box.max.x)*0.5f, box.min.y, (box.min.z+box.max.z)*0.5f };
 
-    float yaw = 0.4f, pitch = 0.22f, dist = 7.5f;
+    // ---- Stato auto ----
+    Vector3 carPos = { 0, 0, 0 };
+    float carYaw = 0.0f;           // rotazione Y auto (radianti)
+    float carSpeed = 0.0f;         // velocità attuale
+    const float MAX_SPEED = 25.0f; // unità/secondo
+    const float ACCEL = 18.0f;
+    const float BRAKE = 30.0f;
+    const float DRAG = 2.0f;
+    const float TURN_SPEED = 2.5f; // rad/s a velocità max
+
+    // ---- Stato camera ----
+    CamMode camMode = CAM_ORBITAL;
+    float orbitalYaw = 0.4f, orbitalPitch = 0.22f, orbitalDist = 7.5f;
+    float freeYaw = 0.0f, freePitch = 0.0f;
+    Vector3 freePos = { 0, 2, 10 };
+    float followDist = 8.0f, followHeight = 2.5f, followLerp = 0.08f;
+
+    // ---- Sole ----
     float sunElev = 0.30f, sunAzim = 3.14f;
-    Vector3 paint = { PAINT_OPTS[paintIdx].r/255.0f, PAINT_OPTS[paintIdx].g/255.0f, PAINT_OPTS[paintIdx].b/255.0f };
+    Vector3 paintCol = { PAINT_OPTS[paintIdx].r/255.0f, PAINT_OPTS[paintIdx].g/255.0f, PAINT_OPTS[paintIdx].b/255.0f };
 
     while (!WindowShouldClose())
     {
-        // ---- Input camera orbitale ----
-        Vector2 m = GetMouseDelta();
-        yaw   -= m.x * 0.003f;
-        pitch  = Clamp(pitch + m.y * 0.003f, -0.1f, 1.2f);
-        dist   = Clamp(dist - GetMouseWheelMove()*0.8f, 3.0f, 20.0f);
+        float dt = GetFrameTime();
+
+        // ===== INPUT =====
+        // Camera mode toggle: TAB
+        if (IsKeyPressed(KEY_TAB)) {
+            camMode = (camMode + 1) % 3;
+        }
+
+        // Paint colors 1-5
         if (IsKeyPressed(KEY_ONE))   paintIdx = 0;
         if (IsKeyPressed(KEY_TWO))   paintIdx = 1;
         if (IsKeyPressed(KEY_THREE)) paintIdx = 2;
         if (IsKeyPressed(KEY_FOUR))  paintIdx = 3;
         if (IsKeyPressed(KEY_FIVE))  paintIdx = 4;
-        paint.x = PAINT_OPTS[paintIdx].r/255.0f;
-        paint.y = PAINT_OPTS[paintIdx].g/255.0f;
-        paint.z = PAINT_OPTS[paintIdx].b/255.0f;
+        paintCol.x = PAINT_OPTS[paintIdx].r/255.0f;
+        paintCol.y = PAINT_OPTS[paintIdx].g/255.0f;
+        paintCol.z = PAINT_OPTS[paintIdx].b/255.0f;
 
-        // ---- Sole dinamico: cala lentamente, cicla giorno->tramonto->notte ----
-        sunElev -= 0.012f * GetFrameTime();
+        // Car movement (WASD / frecce) - funziona in tutte le modalità camera
+        bool accel = IsKeyDown(KEY_W) || IsKeyDown(KEY_UP);
+        bool brake = IsKeyDown(KEY_S) || IsKeyDown(KEY_DOWN);
+        bool turnLeft  = IsKeyDown(KEY_A) || IsKeyDown(KEY_LEFT);
+        bool turnRight = IsKeyDown(KEY_D) || IsKeyDown(KEY_RIGHT);
+
+        if (accel)  carSpeed += ACCEL * dt;
+        if (brake)  carSpeed -= BRAKE * dt;
+        carSpeed -= carSpeed * DRAG * dt; // attrito
+        carSpeed = Clamp(carSpeed, -MAX_SPEED*0.3f, MAX_SPEED);
+
+        // Sterzata proporzionale alla velocità
+        float turnAmount = TURN_SPEED * dt * Clamp(fabsf(carSpeed) / MAX_SPEED, 0.2f, 1.0f);
+        if (turnLeft && carSpeed > 0.1f)  carYaw += turnAmount;
+        if (turnRight && carSpeed > 0.1f) carYaw -= turnAmount;
+        if (turnLeft && carSpeed < -0.1f) carYaw -= turnAmount; // retromarcia inversa
+        if (turnRight && carSpeed < -0.1f) carYaw += turnAmount;
+
+        // Avanti nella direzione dell'auto
+        Vector3 forward = { sinf(carYaw), 0, cosf(carYaw) };
+        carPos.x += forward.x * carSpeed * dt;
+        carPos.z += forward.z * carSpeed * dt;
+
+        // ===== SOLE DINAMICO =====
+        sunElev -= 0.012f * dt;
         if (sunElev < -0.30f) sunElev = 0.45f;
-        sunAzim += 0.02f * GetFrameTime();
+        sunAzim += 0.02f * dt;
         Vector3 sunDir = { cosf(sunElev)*cosf(sunAzim), sinf(sunElev), cosf(sunElev)*sinf(sunAzim) };
         float warm = 1.0f - Clamp(sunElev/0.30f, 0.0f, 1.0f);
         float dayF = Clamp(sunElev*4.0f + 0.25f, 0.03f, 1.0f);
         Vector3 sunCol = { 1.0f, 0.85f - 0.45f*warm, 0.60f - 0.50f*warm };
         sunCol.x *= dayF; sunCol.y *= dayF; sunCol.z *= dayF;
 
-        // ---- Camera ----
-        Vector3 camT = { c.x, c.y + 0.7f, c.z };
-        Vector3 camP = { camT.x + dist*cosf(pitch)*sinf(yaw),
-                         camT.y + dist*sinf(pitch),
-                         camT.z + dist*cosf(pitch)*cosf(yaw) };
+        // ===== CAMERA per modalità =====
         Camera3D cam = { 0 };
-        cam.position = camP; cam.target = camT;
-        cam.up = (Vector3){0,1,0}; cam.fovy = 45; cam.projection = CAMERA_PERSPECTIVE;
-        Vector3 camF = Vector3Normalize(Vector3Subtract(camT, camP));
-        Vector3 camR = Vector3Normalize(Vector3CrossProduct(camF, cam.up));
-        Vector3 camU = Vector3CrossProduct(camR, camF);
+        cam.fovy = 45; cam.projection = CAMERA_PERSPECTIVE;
+        Vector3 camF, camR, camU;
 
-        model.transform = MatrixTranslate(-c.x, -c.y, -c.z);
+        switch (camMode) {
+            case CAM_ORBITAL: {
+                // Orbital: mouse orbita, rotella zoom
+                Vector2 m = GetMouseDelta();
+                orbitalYaw   -= m.x * 0.003f;
+                orbitalPitch  = Clamp(orbitalPitch + m.y * 0.003f, -0.1f, 1.2f);
+                orbitalDist   = Clamp(orbitalDist - GetMouseWheelMove()*0.8f, 3.0f, 30.0f);
+                Vector3 target = { carPos.x, carPos.y + 0.7f, carPos.z };
+                cam.target = target;
+                cam.position = (Vector3){
+                    target.x + orbitalDist*cosf(orbitalPitch)*sinf(orbitalYaw),
+                    target.y + orbitalDist*sinf(orbitalPitch),
+                    target.z + orbitalDist*cosf(orbitalPitch)*cosf(orbitalYaw)
+                };
+                cam.up = (Vector3){0,1,0};
+            } break;
 
+            case CAM_FOLLOW: {
+                // Follow: camera dietro l'auto, smussata
+                Vector3 target = { carPos.x, carPos.y + 0.7f, carPos.z };
+                Vector3 desiredPos = {
+                    target.x - sinf(carYaw) * followDist,
+                    target.y + followHeight,
+                    target.z - cosf(carYaw) * followDist
+                };
+                // Lerp posizione camera per smooth follow
+                static Vector3 followCamPos = {0,0,0};
+                if (followCamPos.x == 0 && followCamPos.y == 0 && followCamPos.z == 0)
+                    followCamPos = desiredPos;
+                followCamPos = Vector3Lerp(followCamPos, desiredPos, followLerp * 60.0f * dt);
+                cam.position = followCamPos;
+                cam.target = target;
+                cam.up = (Vector3){0,1,0};
+                // Scroll wheel cambia distanza follow
+                followDist = Clamp(followDist - GetMouseWheelMove()*0.5f, 4.0f, 20.0f);
+            } break;
+
+            case CAM_FREE: {
+                // Free fly: WASD muove camera, mouse ruota, Q/E su/giù
+                Vector2 m = GetMouseDelta();
+                freeYaw   -= m.x * 0.003f;
+                freePitch  = Clamp(freePitch + m.y * 0.003f, -1.5f, 1.5f);
+                float moveSpeed = 15.0f * dt;
+                if (IsKeyDown(KEY_LEFT_SHIFT)) moveSpeed *= 3.0f;
+                Vector3 fwd = { cosf(freePitch)*sinf(freeYaw), sinf(freePitch), cosf(freePitch)*cosf(freeYaw) };
+                Vector3 rgt = { cosf(freeYaw), 0, -sinf(freeYaw) };
+                if (IsKeyDown(KEY_W)) freePos = Vector3Add(freePos, Vector3Scale(fwd, moveSpeed));
+                if (IsKeyDown(KEY_S)) freePos = Vector3Subtract(freePos, Vector3Scale(fwd, moveSpeed));
+                if (IsKeyDown(KEY_D)) freePos = Vector3Add(freePos, Vector3Scale(rgt, moveSpeed));
+                if (IsKeyDown(KEY_A)) freePos = Vector3Subtract(freePos, Vector3Scale(rgt, moveSpeed));
+                if (IsKeyDown(KEY_Q)) freePos.y += moveSpeed;
+                if (IsKeyDown(KEY_E)) freePos.y -= moveSpeed;
+                cam.position = freePos;
+                cam.target = Vector3Add(freePos, fwd);
+                cam.up = (Vector3){0,1,0};
+                // Scroll wheel FOV
+                cam.fovy = Clamp(cam.fovy - GetMouseWheelMove()*2.0f, 20.0f, 90.0f);
+            } break;
+        }
+
+        camF = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
+        camR = Vector3Normalize(Vector3CrossProduct(camF, cam.up));
+        camU = Vector3CrossProduct(camR, camF);
+
+        // ===== MODEL TRANSFORM: centra + ruota + posiziona auto =====
+        Matrix translateCenter = MatrixTranslate(-modelCenter.x, -modelCenter.y, -modelCenter.z);
+        Matrix rotateCar = MatrixRotateY(carYaw);
+        Matrix translateCar = MatrixTranslate(carPos.x, carPos.y, carPos.z);
+        model.transform = MatrixMultiply(MatrixMultiply(translateCenter, rotateCar), translateCar);
+
+        // ===== RENDER =====
         BeginDrawing();
             ClearBackground(BLACK);
 
-            // ---- Cielo: fullscreen quad con shader analitico ----
+            // ---- Cielo: fullscreen quad ----
             Vector2 res = { (float)GetScreenWidth(), (float)GetScreenHeight() };
             BeginShaderMode(skyShader);
                 SetShaderValue(skyShader, GetShaderLocation(skyShader,"uRes"), &res, SHADER_UNIFORM_VEC2);
-                SetShaderValue(skyShader, GetShaderLocation(skyShader,"uCamPos"), &camP, SHADER_UNIFORM_VEC3);
+                SetShaderValue(skyShader, GetShaderLocation(skyShader,"uCamPos"), &cam.position, SHADER_UNIFORM_VEC3);
                 SetShaderValue(skyShader, GetShaderLocation(skyShader,"uCamF"), &camF, SHADER_UNIFORM_VEC3);
                 SetShaderValue(skyShader, GetShaderLocation(skyShader,"uCamR"), &camR, SHADER_UNIFORM_VEC3);
                 SetShaderValue(skyShader, GetShaderLocation(skyShader,"uCamU"), &camU, SHADER_UNIFORM_VEC3);
@@ -246,17 +354,15 @@ int main(void)
                 DrawRectangle(0, 0, GetScreenWidth(), GetScreenHeight(), WHITE);
             EndShaderMode();
 
-            // ---- Auto: PBR per-mesh con parametri reali del GLB ----
+            // ---- Auto: PBR per-mesh ----
             BeginMode3D(cam);
-                SetShaderValue(shader, locCam,    &camP,    SHADER_UNIFORM_VEC3);
-                SetShaderValue(shader, locSunDir, &sunDir,  SHADER_UNIFORM_VEC3);
-                SetShaderValue(shader, locSunCol, &sunCol,  SHADER_UNIFORM_VEC3);
-                SetShaderValue(shader, locPaint,  &paint,   SHADER_UNIFORM_VEC3);
+                SetShaderValue(shader, locCam,    &cam.position, SHADER_UNIFORM_VEC3);
+                SetShaderValue(shader, locSunDir, &sunDir,       SHADER_UNIFORM_VEC3);
+                SetShaderValue(shader, locSunCol, &sunCol,       SHADER_UNIFORM_VEC3);
+                SetShaderValue(shader, locPaint,  &paintCol,     SHADER_UNIFORM_VEC3);
                 float tintBody = 1.0f, tintOther = 0.0f;
-                float alphaCutDummy = 0.0f;
-                (void)alphaCutDummy;
 
-                // Pass 1: materiali opachi
+                // Pass 1: opachi
                 for (int i = 0; i < model.meshCount; i++) {
                     int mi = model.meshMaterial[i];
                     if (mi < 0 || mi >= NMAT_GLB) continue;
@@ -274,7 +380,7 @@ int main(void)
                     SetShaderValue(shader, locTint, (mi == 0) ? &tintBody : &tintOther, SHADER_UNIFORM_FLOAT);
                     DrawMesh(model.meshes[i], model.materials[mi], model.transform);
                 }
-                // Pass 2: materiali trasparenti (vetri)
+                // Pass 2: trasparenti (vetri)
                 for (int i = 0; i < model.meshCount; i++) {
                     int mi = model.meshMaterial[i];
                     if (mi < 0 || mi >= NMAT_GLB || !GLBMAT[mi].blend) continue;
@@ -293,8 +399,12 @@ int main(void)
                 }
             EndMode3D();
 
-            DrawText("BMW M4 2021 - Tramonto Dinamico", 10, 10, 20, RAYWHITE);
-            DrawText("Mouse: ruota camera | Rotella: zoom | 1-5: vernice", 10, 35, 15, LIGHTGRAY);
+            // ---- HUD ----
+            DrawText("BMW M4 2021 - PBR Tramonto Dinamico", 10, 10, 20, RAYWHITE);
+            const char* modeStr[] = { "ORBITAL (mouse orbita, rotella zoom)", "FOLLOW (dietro auto, rotella distanza)", "FREE FLY (WASD+mouse, Q/E su/giù, rotella FOV)" };
+            DrawText(TextFormat("Camera: %s  [TAB per cambiare]", modeStr[camMode]), 10, 35, 15, LIGHTGRAY);
+            DrawText("Auto: W/S accel/brake  A/D sterza  |  1-5: vernice", 10, 55, 15, LIGHTGRAY);
+            DrawText(TextFormat("Vel: %.1f km/h  Pos: %.1f, %.1f, %.1f  Yaw: %.1f°", fabsf(carSpeed)*3.6f, carPos.x, carPos.y, carPos.z, carYaw*RAD2DEG), 10, 75, 15, LIGHTGRAY);
             DrawFPS(GetScreenWidth()-90, 10);
         EndDrawing();
     }
