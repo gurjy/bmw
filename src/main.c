@@ -1,5 +1,5 @@
 /* =====================================================================
-   BMW M4 2021 - PBR + Cielo Tramonto Dinamico + Strada + Fisica Auto
+   BMW M4 2021 - PBR + Tramonto Dinamico + Strada + Fisica Auto
    Tutto procedurale GLSL: niente cubemap CPU.
    ===================================================================== */
 #include "raylib.h"
@@ -13,7 +13,6 @@
 
 typedef enum { CAM_ORBITAL = 0, CAM_FOLLOW = 1, CAM_FREE = 2 } CamMode;
 
-// Vernici (tasti 1-5) - applicate a tutti i materiali carrozzeria (clearcoat > 0.5)
 static const Color PAINT_OPTS[5] = {
     { 25,  25,  28, 255 },  // 1: Nero Carbonio
     { 30,  60, 140, 255 },  // 2: Blu Marina Bay (default)
@@ -23,7 +22,7 @@ static const Color PAINT_OPTS[5] = {
 };
 static int paintIdx = 1;
 
-/* ---- Funzione cielo condivisa: scattering Rayleigh+Mie semplificato ---- */
+/* ---- Sky shader: Rayleigh+Mie + disco sole + stelle ---- */
 #define GLSL_SKY \
 "vec3 SkyColor(vec3 d, vec3 sd){\n" \
 "  float sunDot = max(dot(d, sd), 0.0);\n" \
@@ -112,9 +111,8 @@ static const char *pbrFS =
     "uniform vec3 uSunDir;\n"
     "uniform vec3 uSunColor;\n"
     "uniform vec3 uPaint;\n"
-    "uniform float uTint;\n"
-    "uniform float uIsBody;\n"     // 1 = carrozzeria (applica vernice), 0 = no
-    "uniform float uIsRoad;\n"     // 1 = asfalto (speciale)
+    "uniform float uIsBody;\n"     // 1 = carrozzeria
+    "uniform float uIsRoad;\n"     // 1 = asfalto
     "const float PI = 3.14159265;\n"
     GLSL_SKY
     "float D_GGX(float NoH,float a){ float a2=a*a; float d=(NoH*NoH)*(a2-1.0)+1.0; return a2/(PI*d*d); }\n"
@@ -125,14 +123,10 @@ static const char *pbrFS =
     "  float hasTex = step(0.5, tex.a);\n"
     "  vec3 base = uBaseColor.rgb;\n"
     "  if (hasTex > 0.5) base = tex.rgb * uBaseColor.rgb;\n"
-    "  // Carrozzeria: usa colore vernice come base, moltiplica per texture se presente\n"
-    "  if (uIsBody > 0.5) {\n"
-    "    base = uPaint * (hasTex > 0.5 ? tex.rgb : vec3(1.0));\n"
-    "  }\n"
-    "  // Strada: texture asfalto + rumore procedurale per variazione\n"
+    "  if (uIsBody > 0.5) base = uPaint * (hasTex > 0.5 ? tex.rgb : vec3(1.0));\n"
     "  if (uIsRoad > 0.5) {\n"
-    "    float n = sin(fragPosW.x*8.0 + fragPosW.z*5.0) * cos(fragPosW.x*13.0 - fragPosW.z*7.0);\n"
-    "    base = base * (0.95 + 0.1 * n);\n"
+    "    float n = sin(fragPosW.x*6.0 + fragPosW.z*4.0) * cos(fragPosW.x*11.0 - fragPosW.z*9.0);\n"
+    "    base = base * (0.96 + 0.08 * n);\n"
     "  }\n"
     "  if (uBaseColor.a < 0.5) discard;\n"
     "  base = pow(base, vec3(2.2));\n"
@@ -157,11 +151,9 @@ static const char *pbrFS =
     "  vec3 skyR = SkyColor(R, uSunDir);\n"
     "  float fr = pow(1.0-NoV, 5.0);\n"
     "  vec3 Fenv = F0 + (max(vec3(1.0-rough), F0) - F0) * fr;\n"
-    "  // Strada: meno riflessione specular cielo, più diffusione\n"
-    "  float roughMod = uIsRoad > 0.5 ? rough * 1.5 : rough;\n"
-    "  vec3 amb = SkyColor(N, uSunDir)*0.5 + vec3(uIsRoad > 0.5 ? 0.02 : 0.015);\n"
-    "  vec3 ibl = skyR*Fenv*(1.0-roughMod*0.55) + amb*base*kd*(1.0-roughMod*0.5);\n"
-    "  // Clearcoat solo su carrozzeria\n"
+    "  float roughMod = uIsRoad > 0.5 ? rough * 1.3 : rough;\n"
+    "  vec3 amb = SkyColor(N, uSunDir)*0.5 + vec3(uIsRoad > 0.5 ? 0.025 : 0.015);\n"
+    "  vec3 ibl = skyR*Fenv*(1.0-roughMod*0.5) + amb*base*kd*(1.0-roughMod*0.4);\n"
     "  float ccF = 0.04 + 0.96*pow(1.0-NoV,5.0);\n"
     "  vec3 cc = vec3(0.0);\n"
     "  if (uIsBody > 0.5 && uClearcoat > 0.5) {\n"
@@ -173,7 +165,7 @@ static const char *pbrFS =
     "  finalColor = vec4(col, 1.0);\n"
     "}\n";
 
-/* ---- Mesh piano stradale (generato una volta) ---- */
+/* ---- Mesh piano stradale ---- */
 static Model CreateRoadModel(float size, int segments)
 {
     Mesh mesh = GenMeshPlane(size, size, segments, segments);
@@ -181,7 +173,7 @@ static Model CreateRoadModel(float size, int segments)
     return model;
 }
 
-/* ---- Helper: verifica se materiale è carrozzeria (clearcoat alto) ---- */
+/* ---- Carrozzeria: clearcoat alto + metallic medio/alto ---- */
 static bool IsBodyMaterial(int matIdx)
 {
     if (matIdx < 0 || matIdx >= NMAT_GLB) return false;
@@ -190,7 +182,7 @@ static bool IsBodyMaterial(int matIdx)
 
 int main(void)
 {
-    InitWindow(1280, 720, "BMW M4 2021 - PBR Tramonto Dinamico + Strada");
+    InitWindow(1280, 720, "BMW M4 2021 - PBR Tramonto + Strada");
     SetTargetFPS(60);
     DisableCursor();
 
@@ -213,7 +205,6 @@ int main(void)
     int locSunDir   = GetShaderLocation(shader, "uSunDir");
     int locSunCol   = GetShaderLocation(shader, "uSunColor");
     int locPaint    = GetShaderLocation(shader, "uPaint");
-    int locTint     = GetShaderLocation(shader, "uTint");
     int locIsBody   = GetShaderLocation(shader, "uIsBody");
     int locIsRoad   = GetShaderLocation(shader, "uIsRoad");
 
@@ -221,7 +212,7 @@ int main(void)
         model.materials[i].shader = shader;
 
     // Road model
-    Model road = CreateRoadModel(400.0f, 80); // 400x400 metri, 80x80 segmenti
+    Model road = CreateRoadModel(400.0f, 80);
 
     // Bounding box auto
     BoundingBox box = GetModelBoundingBox(model);
@@ -231,22 +222,23 @@ int main(void)
     Vector3 carPos = { 0, 0, 0 };
     float carYaw = 0.0f;
     float carSpeed = 0.0f;
-    const float MAX_SPEED = 35.0f;   // m/s (~126 km/h)
+    const float MAX_SPEED = 35.0f;
     const float ACCEL = 12.0f;
     const float BRAKE = 20.0f;
-    const float DRAG_COEFF = 0.32;   // Cx * area * rho / 2m
+    const float DRAG_COEFF = 0.32;
     const float ROLL_RESIST = 0.015f;
     const float TURN_SPEED = 2.8f;
-    const float WHEELBASE = 2.85f;   // BMW M4 passo reale
+    const float WHEELBASE = 2.85f;
     bool handbrake = false;
 
-    // ---- Stato camera ----
-    CamMode camMode = CAM_FOLLOW;  // Default: follow dietro auto
+    // ---- Camera ----
+    CamMode camMode = CAM_FOLLOW;
     float orbitalYaw = 0.4f, orbitalPitch = 0.22f, orbitalDist = 10.0f;
     float freeYaw = 0.0f, freePitch = 0.0f;
     Vector3 freePos = { 0, 5, 20 };
-    float followDist = 9.0f, followHeight = 2.2f, followLerp = 0.06f;
+    float followDist = 9.0f, followHeight = 2.2f;
     static Vector3 followCamPos = {0,0,0};
+    bool followCamInitialized = false;
 
     // ---- Sole ----
     float sunElev = 0.30f, sunAzim = 3.14f;
@@ -257,7 +249,11 @@ int main(void)
         float dt = GetFrameTime();
 
         // ===== INPUT =====
-        if (IsKeyPressed(KEY_TAB)) camMode = (camMode + 1) % 3;
+        if (IsKeyPressed(KEY_TAB)) {
+            camMode = (camMode + 1) % 3;
+            // Reset follow camera when entering FOLLOW mode
+            if (camMode == CAM_FOLLOW) followCamInitialized = false;
+        }
 
         if (IsKeyPressed(KEY_ONE))   paintIdx = 0;
         if (IsKeyPressed(KEY_TWO))   paintIdx = 1;
@@ -268,33 +264,29 @@ int main(void)
         paintCol.y = PAINT_OPTS[paintIdx].g/255.0f;
         paintCol.z = PAINT_OPTS[paintIdx].b/255.0f;
 
-        // Controlli auto
         bool accel = IsKeyDown(KEY_W) || IsKeyDown(KEY_UP);
         bool brake = IsKeyDown(KEY_S) || IsKeyDown(KEY_DOWN);
         bool turnLeft  = IsKeyDown(KEY_A) || IsKeyDown(KEY_LEFT);
         bool turnRight = IsKeyDown(KEY_D) || IsKeyDown(KEY_RIGHT);
         handbrake = IsKeyDown(KEY_SPACE);
 
-        // Fisica longitudinale
+        // Fisica
         float engineForce = 0.0f;
-        if (accel) engineForce = ACCEL * (carSpeed >= 0 ? 1.0f : 2.0f); // più spinta in retromarcia
+        if (accel) engineForce = ACCEL * (carSpeed >= 0 ? 1.0f : 2.0f);
         if (brake) engineForce = -BRAKE * (carSpeed > 0 ? 1.0f : -1.0f);
 
-        // Drag aerodinamico + resistenza rotolamento
         float dragForce = -(DRAG_COEFF * carSpeed * fabsf(carSpeed) + ROLL_RESIST * carSpeed);
         if (handbrake && fabsf(carSpeed) > 0.5f) dragForce -= 15.0f * (carSpeed > 0 ? 1.0f : -1.0f);
 
         carSpeed += (engineForce + dragForce) * dt;
         carSpeed = Clamp(carSpeed, -MAX_SPEED*0.4f, MAX_SPEED);
 
-        // Sterzata: angolo ruote proporzionale a velocità (Ackermann semplificato)
         float steerAngle = 0.0f;
         float speedRatio = Clamp(fabsf(carSpeed) / MAX_SPEED, 0.0f, 1.0f);
         if (turnLeft)  steerAngle =  TURN_SPEED * dt * speedRatio;
         if (turnRight) steerAngle = -TURN_SPEED * dt * speedRatio;
-        if (handbrake) steerAngle *= 1.5f; // oversteer con freno a mano
+        if (handbrake) steerAngle *= 1.5f;
 
-        // Modello cinematico bicicletta
         if (fabsf(carSpeed) > 0.01f) {
             float angularVel = carSpeed * tanf(steerAngle) / WHEELBASE;
             carYaw += angularVel;
@@ -304,7 +296,7 @@ int main(void)
         carPos.x += forward.x * carSpeed * dt;
         carPos.z += forward.z * carSpeed * dt;
 
-        // ===== SOLE DINAMICO =====
+        // ===== SOLE =====
         sunElev -= 0.012f * dt;
         if (sunElev < -0.30f) sunElev = 0.45f;
         sunAzim += 0.02f * dt;
@@ -342,9 +334,11 @@ int main(void)
                     target.y + followHeight,
                     target.z - cosf(carYaw) * followDist
                 };
-                if (followCamPos.x == 0 && followCamPos.y == 0 && followCamPos.z == 0)
+                if (!followCamInitialized) {
                     followCamPos = desiredPos;
-                followCamPos = Vector3Lerp(followCamPos, desiredPos, 1.0f - powf(1.0f - followLerp, 60.0f * dt));
+                    followCamInitialized = true;
+                }
+                followCamPos = Vector3Lerp(followCamPos, desiredPos, 1.0f - powf(0.94f, 60.0f * dt));
                 cam.position = followCamPos;
                 cam.target = target;
                 cam.up = (Vector3){0,1,0};
@@ -398,19 +392,18 @@ int main(void)
                 DrawRectangle(0, 0, GetScreenWidth(), GetScreenHeight(), WHITE);
             EndShaderMode();
 
-            // ---- Auto + Strada ----
+            // ---- Strada + Auto ----
             BeginMode3D(cam);
                 SetShaderValue(shader, locCam,    &cam.position, SHADER_UNIFORM_VEC3);
                 SetShaderValue(shader, locSunDir, &sunDir,       SHADER_UNIFORM_VEC3);
                 SetShaderValue(shader, locSunCol, &sunCol,       SHADER_UNIFORM_VEC3);
                 SetShaderValue(shader, locPaint,  &paintCol,     SHADER_UNIFORM_VEC3);
 
-                // ---- Strada (disegnata prima) ----
-                float isRoad = 1.0f, notRoad = 0.0f, notBody = 0.0f;
-                SetShaderValue(shader, locIsRoad, &isRoad, SHADER_UNIFORM_FLOAT);
-                SetShaderValue(shader, locIsBody, &notBody, SHADER_UNIFORM_FLOAT);
-                // Materiali strada: rough alto, metallic basso, baseColor scuro
-                float roadBase[4] = { 0.12f, 0.12f, 0.13f, 1.0f };
+                // ---- Strada (disegnata PRIMA) ----
+                float one = 1.0f, zero = 0.0f;
+                SetShaderValue(shader, locIsRoad, &one, SHADER_UNIFORM_FLOAT);
+                SetShaderValue(shader, locIsBody, &zero, SHADER_UNIFORM_FLOAT);
+                float roadBase[4] = { 0.10f, 0.10f, 0.11f, 1.0f };
                 float roadMetal = 0.0f, roadRough = 0.9f, roadCC = 0.0f, roadCCR = 0.0f;
                 float roadEm[3] = { 0,0,0 }; float roadEmStr = 1.0f;
                 SetShaderValue(shader, locBaseCol, roadBase, SHADER_UNIFORM_VEC4);
@@ -420,20 +413,19 @@ int main(void)
                 SetShaderValue(shader, locCCR, &roadCCR, SHADER_UNIFORM_FLOAT);
                 SetShaderValue(shader, locEm, roadEm, SHADER_UNIFORM_VEC3);
                 SetShaderValue(shader, locEmStr, &roadEmStr, SHADER_UNIFORM_FLOAT);
-                SetShaderValue(shader, locTint, &notRoad, SHADER_UNIFORM_FLOAT);
-                DrawModel(road, (Vector3){0,0,0}, 1.0f, WHITE);
+                                DrawModel(road, (Vector3){0,0,0}, 1.0f, WHITE);
 
-                // ---- Auto: PBR per-mesh ----
-                SetShaderValue(shader, locIsRoad, &notRoad, SHADER_UNIFORM_FLOAT);
+                // ---- Auto ----
+                SetShaderValue(shader, locIsRoad, &zero, SHADER_UNIFORM_FLOAT);
+                // Pass 1: opachi
                 for (int i = 0; i < model.meshCount; i++) {
                     int mi = model.meshMaterial[i];
                     if (mi < 0 || mi >= NMAT_GLB) continue;
                     const GMat *g = &GLBMAT[mi];
-                    bool isBody = IsBodyMaterial(mi);
-                    bool isGlass = g->blend;
+                    if (g->blend) continue; // salta vetri
 
-                    // Salta vetri nel primo pass
-                    if (isGlass) continue;
+                    bool isBody = IsBodyMaterial(mi);
+                    SetShaderValue(shader, locIsBody, isBody ? &one : &zero, SHADER_UNIFORM_FLOAT);
 
                     float bc[4] = { g->baseR, g->baseG, g->baseB, g->baseA };
                     SetShaderValue(shader, locBaseCol, bc, SHADER_UNIFORM_VEC4);
@@ -443,17 +435,16 @@ int main(void)
                     SetShaderValue(shader, locCCR,   &g->clearcoatRough, SHADER_UNIFORM_FLOAT);
                     float em[3] = { g->emR, g->emG, g->emB };
                     SetShaderValue(shader, locEm, em, SHADER_UNIFORM_VEC3);
-                    SetShaderValue(shader, locEmStr, &g->emStrength, SHADER_UNIFORM_VEC3);
-                    SetShaderValue(shader, locIsBody, isBody ? &isRoad : &notRoad, SHADER_UNIFORM_FLOAT); // reuse isRoad as float 1/0
-                    SetShaderValue(shader, locTint, &notRoad, SHADER_UNIFORM_FLOAT);
-                    DrawMesh(model.meshes[i], model.materials[mi], model.transform);
+                    SetShaderValue(shader, locEmStr, &g->emStrength, SHADER_UNIFORM_FLOAT);
+                                        DrawMesh(model.meshes[i], model.materials[mi], model.transform);
                 }
                 // Pass 2: vetri (trasparenti)
-                SetShaderValue(shader, locIsBody, &notBody, SHADER_UNIFORM_FLOAT);
                 for (int i = 0; i < model.meshCount; i++) {
                     int mi = model.meshMaterial[i];
                     if (mi < 0 || mi >= NMAT_GLB || !GLBMAT[mi].blend) continue;
                     const GMat *g = &GLBMAT[mi];
+                    SetShaderValue(shader, locIsBody, &zero, SHADER_UNIFORM_FLOAT);
+
                     float bc[4] = { g->baseR, g->baseG, g->baseB, g->baseA };
                     SetShaderValue(shader, locBaseCol, bc, SHADER_UNIFORM_VEC4);
                     SetShaderValue(shader, locMetal, &g->metallic, SHADER_UNIFORM_FLOAT);
@@ -462,18 +453,21 @@ int main(void)
                     SetShaderValue(shader, locCCR,   &g->clearcoatRough, SHADER_UNIFORM_FLOAT);
                     float em[3] = { g->emR, g->emG, g->emB };
                     SetShaderValue(shader, locEm, em, SHADER_UNIFORM_VEC3);
-                    SetShaderValue(shader, locEmStr, &g->emStrength, SHADER_UNIFORM_VEC3);
-                    SetShaderValue(shader, locTint, &notRoad, SHADER_UNIFORM_FLOAT);
-                    DrawMesh(model.meshes[i], model.materials[mi], model.transform);
+                    SetShaderValue(shader, locEmStr, &g->emStrength, SHADER_UNIFORM_FLOAT);
+                                        DrawMesh(model.meshes[i], model.materials[mi], model.transform);
                 }
             EndMode3D();
 
-            // ---- HUD ----
-            DrawText("BMW M4 2021 - PBR Tramonto + Strada", 10, 10, 20, RAYWHITE);
-            const char* modeStr[] = { "ORBITAL (mouse orbita, rotella zoom)", "FOLLOW (dietro auto, rotella distanza)", "FREE FLY (WASD+mouse, Q/E su/giù, rotella FOV)" };
-            DrawText(TextFormat("Camera: %s  [TAB]", modeStr[camMode]), 10, 35, 15, LIGHTGRAY);
-            DrawText("Auto: W/S accel/brake  A/D sterza  SPAZIO freno a mano  |  1-5: vernice", 10, 55, 15, LIGHTGRAY);
-            DrawText(TextFormat("Vel: %.0f km/h  Pos: %.0f, %.0f, %.0f  Yaw: %.0f deg", fabsf(carSpeed)*3.6f, carPos.x, carPos.y, carPos.z, carYaw*RAD2DEG), 10, 75, 15, LIGHTGRAY);
+            // ---- HUD (testo nero con sfondo semi-trasparente) ----
+            const char* modeStr[] = { "ORBITAL", "FOLLOW", "FREE FLY" };
+            int hudX = 10, hudY = 10, lineH = 22;
+            // Sfondo HUD
+            DrawRectangle(hudX-5, hudY-5, 420, 100, (Color){0,0,0,180});
+            DrawText("BMW M4 2021 - PBR Tramonto + Strada", hudX, hudY, 20, RAYWHITE); hudY += lineH;
+            DrawText(TextFormat("Camera: %s  [TAB]", modeStr[camMode]), hudX, hudY, 15, RAYWHITE); hudY += lineH;
+            DrawText("W/S accel/brake  A/D sterza  SPAZIO freno a mano  1-5: vernice", hudX, hudY, 15, RAYWHITE); hudY += lineH;
+            DrawText(TextFormat("Vel: %.0f km/h  Pos: %.0f, %.0f, %.0f  Yaw: %.0f deg", fabsf(carSpeed)*3.6f, carPos.x, carPos.y, carPos.z, carYaw*RAD2DEG), hudX, hudY, 15, RAYWHITE); hudY += lineH;
+            DrawText(TextFormat("Vernice: %d  Sole: %.1f deg", paintIdx+1, sunElev*RAD2DEG), hudX, hudY, 15, RAYWHITE);
             DrawFPS(GetScreenWidth()-90, 10);
         EndDrawing();
     }
