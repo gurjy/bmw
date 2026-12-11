@@ -44,8 +44,11 @@ CTestTestfile.cmake
 *.tar.gz
 *.nsis
 
-# Generated version header
+# Generated files
 src/version.h
+src/*.tmp
+src/*~
+src/*#
 
 # raylib FetchContent cache
 _deps/

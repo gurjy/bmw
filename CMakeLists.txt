@@ -7,7 +7,6 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 # =====================================================================
 # VERSIONING: usa PROJECT_VERSION (default 1.0.0) o tag git
 # =====================================================================
-# Se esiste .git, prova a leggere l'ultimo tag
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
     execute_process(
         COMMAND git describe --tags --always --dirty
@@ -34,7 +33,7 @@ include(FetchContent)
 FetchContent_Declare(
     raylib
     GIT_REPOSITORY https://github.com/raysan5/raylib.git
-    GIT_TAG        6.0          # raylib 6.0
+    GIT_TAG        6.0
     GIT_SHALLOW    TRUE
 )
 FetchContent_MakeAvailable(raylib)
@@ -51,7 +50,6 @@ target_include_directories(${PROJECT_NAME} PRIVATE
 
 target_link_libraries(${PROJECT_NAME} PRIVATE raylib)
 
-# Librerie di sistema Windows
 if (WIN32)
     target_link_libraries(${PROJECT_NAME} PRIVATE opengl32 gdi32 winmm)
 endif()
@@ -69,11 +67,25 @@ add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
 )
 
 # =====================================================================
+# INSTALL: per CPack (crea zip standalone)
+# =====================================================================
+install(TARGETS ${PROJECT_NAME}
+    RUNTIME DESTINATION .
+)
+install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/assets/
+    DESTINATION assets
+)
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/README.md
+    DESTINATION .
+)
+
+# =====================================================================
 # CPACK: pacchetto ZIP con versione
 # =====================================================================
 set(CPACK_GENERATOR "ZIP")
 set(CPACK_PACKAGE_VERSION ${PROJECT_VERSION})
 set(CPACK_PACKAGE_FILE_NAME "${PROJECT_NAME}-${PROJECT_VERSION}-${CMAKE_SYSTEM_NAME}-${CMAKE_SYSTEM_PROCESSOR}")
+set(CPACK_SOURCE_IGNORE_FILES "\.git/;;\.github;;;\\.DS_Store;;;\\~$")
 include(CPack)
 
 # =====================================================================
