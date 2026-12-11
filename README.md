@@ -25,7 +25,10 @@ A real-time physically-based renderer for the BMW M4 2021 model written in C usi
   3. Frozen Silver
   4. San Marino Red
   5. Sunset Orange
-- **Orbital Camera** — Mouse drag to rotate, scroll wheel to zoom
+- **Realistic Car Physics** — Drag, roll resistance, bicycle steering model, handbrake drift
+- **3 Camera Modes** — FOLLOW (chase cam), ORBITAL (mouse orbit), FREE FLY (free camera) — switch with TAB
+- **Procedural Road** — Infinite asphalt plane that follows the car
+- **Cross-Platform** — Uses FetchContent for automatic raylib dependency management
 - **No External Dependencies** — All shaders inline, single C file + headers
 
 ---
@@ -34,9 +37,17 @@ A real-time physically-based renderer for the BMW M4 2021 model written in C usi
 
 | Key / Action | Effect |
 |--------------|--------|
-| Mouse drag | Orbit camera around car |
-| Scroll wheel | Zoom in/out |
+| `W` / `↑` | Accelerate |
+| `S` / `↓` | Brake / Reverse |
+| `A` / `←` | Steer left |
+| `D` / `→` | Steer right |
+| `SPACE` | Handbrake (drift) |
 | `1` – `5` | Switch paint color |
+| `TAB` | Switch camera mode (FOLLOW → ORBITAL → FREE) |
+| Mouse drag | Orbit camera (ORBITAL mode) / Look around (FREE mode) |
+| Scroll wheel | Zoom (ORBITAL/FOLLOW) / FOV (FREE) |
+| `SHIFT` | Speed boost (FREE mode) |
+| `Q` / `E` | Up / Down (FREE mode) |
 | `ESC` | Quit |
 
 ---
@@ -46,26 +57,42 @@ A real-time physically-based renderer for the BMW M4 2021 model written in C usi
 ### Prerequisites
 - **C compiler** (MinGW-w64 / MSVC / GCC / Clang)
 - **CMake** ≥ 3.15
-- **raylib 6.0** static library (`libraylib.a`)
+- **Git** (for FetchContent to download raylib)
 
-### Configure raylib path
-Edit `CMakeLists.txt` and set `RAYLIB_ROOT` to your raylib installation:
-```cmake
-set(RAYLIB_ROOT "C:/librerie/raylib")  # adjust to your path
-```
-The library must provide:
-```
-${RAYLIB_ROOT}/include/raylib.h
-${RAYLIB_ROOT}/lib/libraylib.a
-```
-
-### Build commands
+### Build Commands
 ```bash
 cd bmw-m4-pbr
 cmake -B build
 cmake --build build --config Release
 ```
-The executable appears at `build/bmw_m4.exe` (or `build/blackhole.exe` depending on project name).
+
+The executable appears at `build/bmw_m4_app.exe` (Windows) or `build/bmw_m4_app` (Linux/macOS).
+
+### Assets
+The `assets/` folder (containing `bmw_m4.glb` and textures) is automatically copied to the build directory during compilation. For distribution, the assets folder must be alongside the executable.
+
+---
+
+## 📦 Release / Distribution
+
+### GitHub Releases (Recommended)
+Pre-built packages are available on the [Releases](https://github.com/gurjy/bmw-m4-pbr/releases) page. Download the ZIP for your platform, extract, and run.
+
+### Creating a Release
+```bash
+# Tag a new version (increments patch by default)
+git tag -a v1.0.0 -m "Release v1.0.0"
+git push origin v1.0.0
+
+# GitHub Actions will build and upload artifacts automatically
+```
+
+### CPack (Local Packaging)
+```bash
+cd build
+cpack -G ZIP
+```
+Creates `bmw_m4_app-<version>-<platform>-<arch>.zip` with executable + assets.
 
 ---
 
@@ -77,14 +104,17 @@ The executable appears at `build/bmw_m4.exe` (or `build/blackhole.exe` depending
 │   ├── bmw_m4.glb           # Source model (glTF 2.0 binary)
 │   └── textures/            # 18 RGB textures (albedo/emissive)
 ├── src/
-│   ├── main.c               # Renderer (~500 lines, self-contained)
+│   ├── main.c               # Renderer (~600 lines, self-contained)
+│   ├── win32_error.c        # Windows error dialog for missing assets
 │   ├── matdata.h            # 57 PBR materials from GLB (generated)
 │   ├── mattex.h             # Material → texture index map (generated)
+│   ├── version.h.in         # Version template (CMake)
 │   └── meshmat.h.tmp        # Mesh → material index (generated)
 ├── gen_matdata.py           # Extract PBR params from GLB → matdata.h
 ├── gen_mattex.py            # Extract texture indices → mattex.h
 ├── gen_meshmat.py           # Extract mesh→material order → meshmat.h
 ├── CMakeLists.txt
+├── .gitignore
 └── README.md
 ```
 
@@ -115,6 +145,17 @@ vec3 SkyColor(vec3 viewDir, vec3 sunDir) {
 3. `gen_meshmat.py` reads primitive order → `src/meshmat.h.tmp`
 4. `main.c` includes headers and uploads per-material uniforms before each `DrawMesh()`
 
+### Camera System
+- **FOLLOW**: Spring-damped chase camera behind car, adjustable distance (scroll wheel)
+- **ORBITAL**: Mouse orbit around car, zoom with scroll wheel
+- **FREE**: WASD+QE movement, mouse look, SHIFT for speed
+
+### Physics Model
+- Bicycle model steering: `angularVel = speed * tan(steerAngle) / wheelbase`
+- Drag force: `F_drag = -C_d * v * |v|`
+- Rolling resistance: `F_roll = -C_rr * v`
+- Handbrake: Additional rear braking force for drifting
+
 ---
 
 ## 📸 Screenshots
@@ -125,7 +166,7 @@ vec3 SkyColor(vec3 viewDir, vec3 sunDir) {
 
 ## 🚀 Release / Binary
 
-Pre-built Windows binaries are available on the [Releases](https://github.com/gurjy/bmw/releases) page. Download `bmw_m4.zip`, extract, and run `bmw_m4.exe`.
+Pre-built Windows binaries are available on the [Releases](https://github.com/gurjy/bmw-m4-pbr/releases) page. Download `bmw_m4_app-<version>-Windows-x86_64.zip`, extract, and run `bmw_m4_app.exe`.
 
 ---
 

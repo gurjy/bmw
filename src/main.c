@@ -7,9 +7,15 @@
 #include "rlgl.h"
 #include <stdio.h>
 #include <math.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "matdata.h"
 #include "mattex.h"
+#include "version.h"
+
+// Dichiarazione esterna per la funzione di errore Windows (in win32_error.c)
+void ShowAssetErrorDialog(const char* assetPath);
 
 typedef enum { CAM_ORBITAL = 0, CAM_FOLLOW = 1, CAM_FREE = 2 } CamMode;
 
@@ -22,49 +28,49 @@ static const Color PAINT_OPTS[5] = {
 };
 static int paintIdx = 1;
 
-/* ---- Sky shader: Rayleigh+Mie + disco sole + stelle ---- */
+/* ---- Sky shader: Rayleigh+Mie + disco sole + stelle (per skybox sphere) ---- */
 #define GLSL_SKY \
 "vec3 SkyColor(vec3 d, vec3 sd){\n" \
 "  float sunDot = max(dot(d, sd), 0.0);\n" \
 "  float day = smoothstep(-0.08, 0.18, sd.y);\n" \
 "  float warm = 1.0 - smoothstep(0.0, 0.30, sd.y);\n" \
 "  float up = max(d.y, 0.0);\n" \
-"  vec3 zenith  = mix(vec3(0.012,0.018,0.05), vec3(0.10,0.28,0.70), day);\n" \
-"  vec3 horizon = mix(vec3(0.015,0.02,0.045),\n" \
-"                     mix(vec3(0.55,0.60,0.68), vec3(1.0,0.45,0.14), warm), day);\n" \
-"  float hb = pow(1.0 - up, 3.0);\n" \
+"  vec3 zenith  = mix(vec3(0.008,0.012,0.04), vec3(0.06,0.22,0.65), day);\n" \
+"  vec3 horizon = mix(vec3(0.01,0.015,0.03),\n" \
+"                     mix(vec3(0.45,0.5,0.6), vec3(1.0,0.5,0.12), warm), day);\n" \
+"  float hb = pow(1.0 - up, 2.5);\n" \
 "  vec3 col = mix(zenith, horizon, hb);\n" \
-"  col += vec3(1.0,0.55,0.18) * pow(sunDot, 6.0) * (0.25 + 2.5*warm) * day;\n" \
-"  col += vec3(1.0,0.40,0.10) * pow(sunDot, 2.0) * 0.22 * warm * day;\n" \
-"  float disk = smoothstep(0.9996, 0.99995, sunDot);\n" \
-"  vec3 sunCol = mix(vec3(1.0,0.85,0.60), vec3(1.0,0.35,0.08), warm);\n" \
-"  col += sunCol * disk * 18.0 * day;\n" \
-"  col += sunCol * pow(sunDot, 60.0) * 1.5 * day;\n" \
+"  col += vec3(1.0,0.6,0.2) * pow(sunDot, 8.0) * (0.3 + 3.0*warm) * day;\n" \
+"  col += vec3(1.0,0.45,0.12) * pow(sunDot, 3.0) * 0.3 * warm * day;\n" \
+"  float disk = smoothstep(0.9995, 0.9999, sunDot);\n" \
+"  vec3 sunCol = mix(vec3(1.0,0.9,0.65), vec3(1.0,0.4,0.1), warm);\n" \
+"  col += sunCol * disk * 25.0 * day;\n" \
+"  col += sunCol * pow(sunDot, 80.0) * 2.0 * day;\n" \
 "  return col;\n" \
 "}\n"
 
-static const char *skyVS =
+static const char *skyboxVS =
     "#version 330\n"
     "in vec3 vertexPosition;\n"
     "in vec2 vertexTexCoord;\n"
-    "out vec2 fragUV;\n"
+    "in vec3 vertexNormal;\n"
+    "out vec3 worldPos;\n"
     "uniform mat4 mvp;\n"
-    "void main(){ fragUV = vertexTexCoord; gl_Position = mvp*vec4(vertexPosition,1.0); }\n";
+    "uniform mat4 matModel;\n"
+    "void main(){\n"
+    "  worldPos = vec3(matModel * vec4(vertexPosition, 1.0));\n"
+    "  gl_Position = mvp * vec4(vertexPosition, 1.0);\n"
+    "}\n";
 
-static const char *skyFS =
+static const char *skyboxFS =
     "#version 330\n"
-    "in vec2 fragUV;\n"
+    "in vec3 worldPos;\n"
     "out vec4 finalColor;\n"
-    "uniform vec2 uRes;\n"
     "uniform vec3 uCamPos;\n"
-    "uniform vec3 uCamF;\n"
-    "uniform vec3 uCamR;\n"
-    "uniform vec3 uCamU;\n"
     "uniform vec3 uSunDir;\n"
     GLSL_SKY
     "void main(){\n"
-    "  vec2 uv = (gl_FragCoord.xy - 0.5*uRes) / uRes.y;\n"
-    "  vec3 d = normalize(uCamF*1.4 + uCamR*uv.x + uCamU*uv.y);\n"
+    "  vec3 d = normalize(worldPos - uCamPos);\n"
     "  vec3 col = SkyColor(d, uSunDir);\n"
     "  float day = smoothstep(-0.08, 0.18, uSunDir.y);\n"
     "  vec3 c = floor(d*300.0);\n"
@@ -111,8 +117,8 @@ static const char *pbrFS =
     "uniform vec3 uSunDir;\n"
     "uniform vec3 uSunColor;\n"
     "uniform vec3 uPaint;\n"
-    "uniform float uIsBody;\n"     // 1 = carrozzeria
-    "uniform float uIsRoad;\n"     // 1 = asfalto
+    "uniform float uIsBody;\n"
+    "uniform float uIsRoad;\n"
     "const float PI = 3.14159265;\n"
     GLSL_SKY
     "float D_GGX(float NoH,float a){ float a2=a*a; float d=(NoH*NoH)*(a2-1.0)+1.0; return a2/(PI*d*d); }\n"
@@ -173,27 +179,86 @@ static Model CreateRoadModel(float size, int segments)
     return model;
 }
 
-/* ---- Carrozzeria: clearcoat alto + metallic medio/alto ---- */
+/* ---- Skybox sphere (grande, centrata sulla camera) ---- */
+static Model CreateSkyboxModel(float radius)
+{
+    Mesh mesh = GenMeshSphere(radius, 64, 64);
+    // Inverti normali per vedere l'interno
+    for (int i = 0; i < mesh.vertexCount; i++) {
+        ((float*)mesh.normals)[i*3+0] *= -1;
+        ((float*)mesh.normals)[i*3+1] *= -1;
+        ((float*)mesh.normals)[i*3+2] *= -1;
+    }
+    Model model = LoadModelFromMesh(mesh);
+    return model;
+}
+
+/* ---- Carrozzeria: clearcoat alto E metallic medio (Material_692/698/279/574) ---- */
 static bool IsBodyMaterial(int matIdx)
 {
     if (matIdx < 0 || matIdx >= NMAT_GLB) return false;
-    return GLBMAT[matIdx].clearcoat > 0.5f && GLBMAT[matIdx].metallic > 0.3f;
+    return GLBMAT[matIdx].clearcoat > 0.1f && GLBMAT[matIdx].metallic > 0.2f;
+}
+
+// ---- Helper: trova percorso assets (accanto all'eseguibile o in CWD) ----
+static const char* FindAssetsPath(const char* subpath) {
+    static char full[512];
+    // 1. Prova accanto all'eseguibile
+    const char* exePath = GetApplicationDirectory();
+    if (exePath) {
+        snprintf(full, sizeof(full), "%s/%s", exePath, subpath);
+        if (FileExists(full)) return full;
+    }
+    // 2. Prova CWD
+    snprintf(full, sizeof(full), "%s", subpath);
+    if (FileExists(full)) return full;
+    // 3. Fallback
+    return subpath;
 }
 
 int main(void)
 {
+    // Messaggio versione all'avvio
+    printf("========================================\n");
+    printf("%s v%s\n", PROJECT_NAME, PROJECT_VERSION);
+    printf("Build: %s\n", BUILD_DATE);
+    printf("========================================\n");
+    printf("Controllo asset...\n");
+
     InitWindow(1280, 720, "BMW M4 2021 - PBR Tramonto + Strada");
     SetTargetFPS(60);
     DisableCursor();
 
-    Model model = LoadModel("assets/bmw_m4.glb");
-    if (model.meshCount == 0) { CloseWindow(); return 1; }
+    const char* modelPath = FindAssetsPath("assets/bmw_m4.glb");
+    Model model = LoadModel(modelPath);
+    if (model.meshCount == 0) {
+        TraceLog(LOG_ERROR, "Modello non trovato: %s", modelPath);
+        TraceLog(LOG_ERROR, "Assicurati che la cartella 'assets/' sia accanto all'eseguibile.");
+        ShowAssetErrorDialog(modelPath);
+        CloseWindow();
+        return 1;
+    }
+
+    /* ---- Carica 18 texture da assets/textures/ ---- */
+    Texture2D textures[18];
+    for (int i = 0; i < 18; i++) {
+        char relPath[128];
+        sprintf(relPath, "assets/textures/image_%d.png", i);
+        const char* fullPath = FindAssetsPath(relPath);
+        textures[i] = LoadTexture(fullPath);
+        if (textures[i].id == 0) {
+            TraceLog(LOG_WARNING, "Texture non trovata: %s (cercato: %s)", relPath, fullPath);
+        } else {
+            SetTextureFilter(textures[i], TEXTURE_FILTER_TRILINEAR);
+            GenTextureMipmaps(&textures[i]);
+        }
+    }
 
     Shader shader = LoadShaderFromMemory(pbrVS, pbrFS);
-    Shader skyShader = LoadShaderFromMemory(skyVS, skyFS);
+    Shader skyShader = LoadShaderFromMemory(skyboxVS, skyboxFS);
     if (shader.id == 0 || skyShader.id == 0) { CloseWindow(); return 1; }
 
-    // Uniform locations
+    // Uniform locations PBR
     int locBaseCol  = GetShaderLocation(shader, "uBaseColor");
     int locMetal    = GetShaderLocation(shader, "uMetallic");
     int locRough    = GetShaderLocation(shader, "uRoughness");
@@ -208,11 +273,20 @@ int main(void)
     int locIsBody   = GetShaderLocation(shader, "uIsBody");
     int locIsRoad   = GetShaderLocation(shader, "uIsRoad");
 
+    // Uniform locations Skybox
+    int locSkyCam   = GetShaderLocation(skyShader, "uCamPos");
+    int locSkySun   = GetShaderLocation(skyShader, "uSunDir");
+
     for (int i = 0; i < model.materialCount; i++)
         model.materials[i].shader = shader;
 
-    // Road model
+    // Road model - leggermente sotto Y=0 per evitare Z-fighting
     Model road = CreateRoadModel(400.0f, 80);
+    road.materials[0].shader = shader;  // USA PBR SHADER PER STRADA
+
+    // Skybox sphere (grande, segue la camera)
+    Model skybox = CreateSkyboxModel(500.0f);
+    skybox.materials[0].shader = skyShader;
 
     // Bounding box auto
     BoundingBox box = GetModelBoundingBox(model);
@@ -237,8 +311,9 @@ int main(void)
     float freeYaw = 0.0f, freePitch = 0.0f;
     Vector3 freePos = { 0, 5, 20 };
     float followDist = 9.0f, followHeight = 2.2f;
-    static Vector3 followCamPos = {0,0,0};
+    Vector3 followCamPos = {0,0,0};
     bool followCamInitialized = false;
+    int lastCamMode = -1;
 
     // ---- Sole ----
     float sunElev = 0.30f, sunAzim = 3.14f;
@@ -251,9 +326,13 @@ int main(void)
         // ===== INPUT =====
         if (IsKeyPressed(KEY_TAB)) {
             camMode = (camMode + 1) % 3;
-            // Reset follow camera when entering FOLLOW mode
-            if (camMode == CAM_FOLLOW) followCamInitialized = false;
         }
+
+        // Reset follow camera SOLO quando si ENTRA in FOLLOW mode
+        if (camMode == CAM_FOLLOW && lastCamMode != CAM_FOLLOW) {
+            followCamInitialized = false;
+        }
+        lastCamMode = camMode;
 
         if (IsKeyPressed(KEY_ONE))   paintIdx = 0;
         if (IsKeyPressed(KEY_TWO))   paintIdx = 1;
@@ -376,30 +455,32 @@ int main(void)
         Matrix translateCar = MatrixTranslate(carPos.x, carPos.y, carPos.z);
         model.transform = MatrixMultiply(MatrixMultiply(translateCenter, rotateCar), translateCar);
 
+        // Skybox segue la camera (centrato su cam.position)
+        skybox.transform = MatrixTranslate(cam.position.x, cam.position.y, cam.position.z);
+
         // ===== RENDER =====
         BeginDrawing();
             ClearBackground(BLACK);
 
-            // ---- Cielo ----
-            Vector2 res = { (float)GetScreenWidth(), (float)GetScreenHeight() };
-            BeginShaderMode(skyShader);
-                SetShaderValue(skyShader, GetShaderLocation(skyShader,"uRes"), &res, SHADER_UNIFORM_VEC2);
-                SetShaderValue(skyShader, GetShaderLocation(skyShader,"uCamPos"), &cam.position, SHADER_UNIFORM_VEC3);
-                SetShaderValue(skyShader, GetShaderLocation(skyShader,"uCamF"), &camF, SHADER_UNIFORM_VEC3);
-                SetShaderValue(skyShader, GetShaderLocation(skyShader,"uCamR"), &camR, SHADER_UNIFORM_VEC3);
-                SetShaderValue(skyShader, GetShaderLocation(skyShader,"uCamU"), &camU, SHADER_UNIFORM_VEC3);
-                SetShaderValue(skyShader, GetShaderLocation(skyShader,"uSunDir"), &sunDir, SHADER_UNIFORM_VEC3);
-                DrawRectangle(0, 0, GetScreenWidth(), GetScreenHeight(), WHITE);
-            EndShaderMode();
-
-            // ---- Strada + Auto ----
+            // ---- Scena 3D ----
             BeginMode3D(cam);
+
+                // 1. SKYBOX (disegnata PRIMA, depth mask OFF per stare dietro a tutto)
+                rlDisableDepthMask();
+                BeginShaderMode(skyShader);
+                    SetShaderValue(skyShader, locSkyCam, &cam.position, SHADER_UNIFORM_VEC3);
+                    SetShaderValue(skyShader, locSkySun, &sunDir, SHADER_UNIFORM_VEC3);
+                    DrawModel(skybox, (Vector3){0,0,0}, 1.0f, WHITE);
+                EndShaderMode();
+                rlEnableDepthMask();
+
+                // 2. STRADA + AUTO
                 SetShaderValue(shader, locCam,    &cam.position, SHADER_UNIFORM_VEC3);
                 SetShaderValue(shader, locSunDir, &sunDir,       SHADER_UNIFORM_VEC3);
                 SetShaderValue(shader, locSunCol, &sunCol,       SHADER_UNIFORM_VEC3);
                 SetShaderValue(shader, locPaint,  &paintCol,     SHADER_UNIFORM_VEC3);
 
-                // ---- Strada (disegnata PRIMA) ----
+                // ---- Strada (segue l'auto su X/Z, Y=-0.05) ----
                 float one = 1.0f, zero = 0.0f;
                 SetShaderValue(shader, locIsRoad, &one, SHADER_UNIFORM_FLOAT);
                 SetShaderValue(shader, locIsBody, &zero, SHADER_UNIFORM_FLOAT);
@@ -413,7 +494,7 @@ int main(void)
                 SetShaderValue(shader, locCCR, &roadCCR, SHADER_UNIFORM_FLOAT);
                 SetShaderValue(shader, locEm, roadEm, SHADER_UNIFORM_VEC3);
                 SetShaderValue(shader, locEmStr, &roadEmStr, SHADER_UNIFORM_FLOAT);
-                                DrawModel(road, (Vector3){0,0,0}, 1.0f, WHITE);
+                DrawModel(road, (Vector3){carPos.x, -0.05f, carPos.z}, 1.0f, WHITE);
 
                 // ---- Auto ----
                 SetShaderValue(shader, locIsRoad, &zero, SHADER_UNIFORM_FLOAT);
@@ -436,9 +517,18 @@ int main(void)
                     float em[3] = { g->emR, g->emG, g->emB };
                     SetShaderValue(shader, locEm, em, SHADER_UNIFORM_VEC3);
                     SetShaderValue(shader, locEmStr, &g->emStrength, SHADER_UNIFORM_FLOAT);
-                                        DrawMesh(model.meshes[i], model.materials[mi], model.transform);
+
+                    // Bind texture se presente
+                    int texIdx = GTEX[mi].texAlbedo;
+                    if (texIdx >= 0 && texIdx < 18 && textures[texIdx].id > 0) {
+                        SetShaderValueTexture(shader, GetShaderLocation(shader, "texture0"), textures[texIdx]);
+                    }
+
+                    DrawMesh(model.meshes[i], model.materials[mi], model.transform);
                 }
-                // Pass 2: vetri (trasparenti)
+                // Pass 2: vetri (trasparenti) - abilita blending via raylib
+                rlEnableDepthMask();
+                rlSetBlendMode(BLEND_ALPHA);
                 for (int i = 0; i < model.meshCount; i++) {
                     int mi = model.meshMaterial[i];
                     if (mi < 0 || mi >= NMAT_GLB || !GLBMAT[mi].blend) continue;
@@ -454,28 +544,39 @@ int main(void)
                     float em[3] = { g->emR, g->emG, g->emB };
                     SetShaderValue(shader, locEm, em, SHADER_UNIFORM_VEC3);
                     SetShaderValue(shader, locEmStr, &g->emStrength, SHADER_UNIFORM_FLOAT);
-                                        DrawMesh(model.meshes[i], model.materials[mi], model.transform);
+
+                    int texIdx = GTEX[mi].texAlbedo;
+                    if (texIdx >= 0 && texIdx < 18 && textures[texIdx].id > 0) {
+                        SetShaderValueTexture(shader, GetShaderLocation(shader, "texture0"), textures[texIdx]);
+                    }
+
+                    DrawMesh(model.meshes[i], model.materials[mi], model.transform);
                 }
+                rlSetBlendMode(BLEND_ALPHA); // reset to default
+                rlDisableDepthMask();
+
             EndMode3D();
 
-            // ---- HUD (testo nero con sfondo semi-trasparente) ----
+            // ---- HUD (testo NERO su sfondo semi-trasparente chiaro) ----
             const char* modeStr[] = { "ORBITAL", "FOLLOW", "FREE FLY" };
             int hudX = 10, hudY = 10, lineH = 22;
-            // Sfondo HUD
-            DrawRectangle(hudX-5, hudY-5, 420, 100, (Color){0,0,0,180});
-            DrawText("BMW M4 2021 - PBR Tramonto + Strada", hudX, hudY, 20, RAYWHITE); hudY += lineH;
-            DrawText(TextFormat("Camera: %s  [TAB]", modeStr[camMode]), hudX, hudY, 15, RAYWHITE); hudY += lineH;
-            DrawText("W/S accel/brake  A/D sterza  SPAZIO freno a mano  1-5: vernice", hudX, hudY, 15, RAYWHITE); hudY += lineH;
-            DrawText(TextFormat("Vel: %.0f km/h  Pos: %.0f, %.0f, %.0f  Yaw: %.0f deg", fabsf(carSpeed)*3.6f, carPos.x, carPos.y, carPos.z, carYaw*RAD2DEG), hudX, hudY, 15, RAYWHITE); hudY += lineH;
-            DrawText(TextFormat("Vernice: %d  Sole: %.1f deg", paintIdx+1, sunElev*RAD2DEG), hudX, hudY, 15, RAYWHITE);
+            // Sfondo HUD chiaro per testo nero
+            DrawRectangle(hudX-5, hudY-5, 440, 110, (Color){255,255,255,200});
+            DrawText("BMW M4 2021 - PBR Tramonto + Strada", hudX, hudY, 20, BLACK); hudY += lineH;
+            DrawText(TextFormat("Camera: %s  [TAB]", modeStr[camMode]), hudX, hudY, 15, BLACK); hudY += lineH;
+            DrawText("W/S accel/brake  A/D sterza  SPAZIO freno a mano  1-5: vernice", hudX, hudY, 15, BLACK); hudY += lineH;
+            DrawText(TextFormat("Vel: %.0f km/h  Pos: %.0f, %.0f, %.0f  Yaw: %.0f deg", fabsf(carSpeed)*3.6f, carPos.x, carPos.y, carPos.z, carYaw*RAD2DEG), hudX, hudY, 15, BLACK); hudY += lineH;
+            DrawText(TextFormat("Vernice: %d  Sole: %.1f deg", paintIdx+1, sunElev*RAD2DEG), hudX, hudY, 15, BLACK);
             DrawFPS(GetScreenWidth()-90, 10);
         EndDrawing();
     }
 
+    for (int i = 0; i < 18; i++) if (textures[i].id) UnloadTexture(textures[i]);
     UnloadShader(shader);
     UnloadShader(skyShader);
     UnloadModel(model);
     UnloadModel(road);
+    UnloadModel(skybox);
     CloseWindow();
     return 0;
 }
