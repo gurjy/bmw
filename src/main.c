@@ -119,6 +119,7 @@ static const char *pbrFS =
     "uniform vec3 uPaint;\n"
     "uniform float uIsBody;\n"
     "uniform float uIsRoad;\n"
+    "uniform vec3 uGroundPos;\n"
     "const float PI = 3.14159265;\n"
     GLSL_SKY
     "float D_GGX(float NoH,float a){ float a2=a*a; float d=(NoH*NoH)*(a2-1.0)+1.0; return a2/(PI*d*d); }\n"
@@ -126,15 +127,30 @@ static const char *pbrFS =
     "vec3 F_Schlick(float u,vec3 F0){ return F0 + (1.0-F0)*pow(1.0-u,5.0); }\n"
     "void main(){\n"
     "  vec4 tex = texture(texture0, fragUV);\n"
-    "  float hasTex = step(0.5, tex.a);\n"
-    "  vec3 base = uBaseColor.rgb;\n"
-    "  if (hasTex > 0.5) base = tex.rgb * uBaseColor.rgb;\n"
-    "  if (uIsBody > 0.5) base = uPaint * (hasTex > 0.5 ? tex.rgb : vec3(1.0));\n"
-    "  if (uIsRoad > 0.5) {\n"
-    "    float n = sin(fragPosW.x*6.0 + fragPosW.z*4.0) * cos(fragPosW.x*11.0 - fragPosW.z*9.0);\n"
-    "    base = base * (0.96 + 0.08 * n);\n"
+    "  float hasValidTex = (tex.a > 0.5) ? 1.0 : 0.0;\n"
+    "  vec3 base;\n"
+    "  // Per carrozzeria: base = vernice selezionata (ignora uBaseColor che può essere 0,0,0 nel GLB)\n"
+    "  // Per altri materiali: usa uBaseColor * texture (o fallback bianco)\n"
+    "  if (uIsBody > 0.5) {\n"
+    "    base = uPaint;\n"
+    "  } else {\n"
+    "    base = mix(uBaseColor.rgb, tex.rgb * uBaseColor.rgb, hasValidTex);\n"
     "  }\n"
-    "  if (uBaseColor.a < 0.5) discard;\n"
+    "  if (uIsRoad > 0.5) {\n"
+    "    // Coordinate locali rispetto all'auto (strada segue la vettura).\n"
+    "    // gp.x = asse trasversale (lati strada), gp.y = asse longitudinale (dove viaggia)\n"
+    "    vec2 gp = fragPosW.xz - uGroundPos.xz;\n"
+    "    // micro-rugosità asfalto (più marcata)\n"
+    "    float n = sin(gp.x*7.0 + gp.y*3.0) * cos(gp.x*13.0 - gp.y*11.0);\n"
+    "    base = base * (0.85 + 0.20 * n);\n"
+    "    // linea continua centrale (gialla) - LUNGITUDINALE (parallela a gp.y)\n"
+    "    float centerLine = smoothstep(0.06, 0.12, abs(gp.x));\n"
+    "    base = mix(base, vec3(0.80, 0.60, 0.10), 1.0 - centerLine);\n"
+    "    // spalline bianche laterali - LUNGITUDINALI ai bordi (|gp.x| ~ 3.0)\n"
+    "    float shoulder = smoothstep(2.7, 3.0, abs(gp.x));\n"
+    "    float edge = 1.0 - smoothstep(3.0, 3.4, abs(gp.x));\n"
+    "    base = mix(base, vec3(0.80, 0.80, 0.80), shoulder * edge);\n"
+    "  }\n"
     "  base = pow(base, vec3(2.2));\n"
     "  float metallic = clamp(uMetallic, 0.0, 1.0);\n"
     "  float rough = clamp(uRoughness, 0.045, 1.0);\n"
@@ -216,8 +232,14 @@ static const char* FindAssetsPath(const char* subpath) {
     return subpath;
 }
 
-int main(void)
+int main(int argc, char** argv)
 {
+    // ---- Modalita' diagnostica: scenario fedele (tap WASD + TAB tra le 3 camere) ----
+    bool diagMode = (argc > 1) && (strstr(argv[1], "diag") != 0);
+    FILE* diagLog = diagMode ? fopen("diag.log", "w") : NULL;
+    int diagFrame = 0;
+    bool vkW = false, vkS = false, vkA = false, vkD = false, vkBrk = false, vkTab = false;
+
     // Messaggio versione all'avvio
     printf("========================================\n");
     printf("%s v%s\n", PROJECT_NAME, PROJECT_VERSION);
@@ -258,6 +280,11 @@ int main(void)
     Shader skyShader = LoadShaderFromMemory(skyboxVS, skyboxFS);
     if (shader.id == 0 || skyShader.id == 0) { CloseWindow(); return 1; }
 
+    // Creamo una texture bianca di fallback per materiali senza texture
+    unsigned char whiteData[4] = { 255, 255, 255, 255 };
+    Image whiteImg = { whiteData, 1, 1, 1, 8 };
+    Texture2D whiteTex = LoadTextureFromImage(whiteImg);
+
     // Uniform locations PBR
     int locBaseCol  = GetShaderLocation(shader, "uBaseColor");
     int locMetal    = GetShaderLocation(shader, "uMetallic");
@@ -290,6 +317,7 @@ int main(void)
 
     // Bounding box auto
     BoundingBox box = GetModelBoundingBox(model);
+    // Y: uso min (bassa) così le ruote toccano y=0; X/Z: centro
     Vector3 modelCenter = { (box.min.x+box.max.x)*0.5f, box.min.y, (box.min.z+box.max.z)*0.5f };
 
     // ---- Stato auto ----
@@ -316,16 +344,23 @@ int main(void)
     int lastCamMode = -1;
 
     // ---- Sole ----
-    float sunElev = 0.30f, sunAzim = 3.14f;
+    // Parte a tramonto basso (0.06 rad ~ 3.5 deg) così all'avvio si vede il cielo caldo
+    // e il disco sole, NON il cielo azzurro di mezzogiorno.
+    float sunElev = 0.06f, sunAzim = 1.85f;   // sole davanti alla camera in FOLLOW: tramonto in visuale
     Vector3 paintCol = { PAINT_OPTS[paintIdx].r/255.0f, PAINT_OPTS[paintIdx].g/255.0f, PAINT_OPTS[paintIdx].b/255.0f };
 
     while (!WindowShouldClose())
     {
         float dt = GetFrameTime();
+        // Spike dt: il primo frame (e i primi ~3, warm-up GPU) puo' durare
+        // secondi -> senza clamp l'auto teletratta, la speed salta e la
+        // camera spara. Limite 1/30 s.
+        if (dt > 1.0f/30.0f) dt = 1.0f/30.0f;
 
         // ===== INPUT =====
-        if (IsKeyPressed(KEY_TAB)) {
+        if (IsKeyPressed(KEY_TAB) || (diagMode && vkTab)) {
             camMode = (camMode + 1) % 3;
+            if (diagLog) fprintf(diagLog, "TAB f=%d -> camMode=%d\n", diagFrame, camMode);
         }
 
         // Reset follow camera SOLO quando si ENTRA in FOLLOW mode
@@ -348,6 +383,27 @@ int main(void)
         bool turnLeft  = IsKeyDown(KEY_A) || IsKeyDown(KEY_LEFT);
         bool turnRight = IsKeyDown(KEY_D) || IsKeyDown(KEY_RIGHT);
         handbrake = IsKeyDown(KEY_SPACE);
+
+        // DIAG: tap virtuali (W per 2 frame, poi S, A, D, TAB su ogni camera)
+        if (diagMode) {
+            if      (diagFrame ==  30) vkW   = true;
+            else if (diagFrame ==  32) { vkW = false; vkS   = true; }
+            else if (diagFrame ==  34) { vkS = false; vkA   = true; }
+            else if (diagFrame ==  36) { vkA = false; vkD   = true; }
+            else if (diagFrame ==  40) vkD = false;
+            else if (diagFrame ==  60) vkTab = true;
+            else if (diagFrame ==  65) { vkTab = false; vkW = true; }      // ora in ORBITAL
+            else if (diagFrame ==  67) { vkW = false; vkS   = true; }
+            else if (diagFrame ==  70) vkS = false;
+            else if (diagFrame ==  90) vkTab = true;
+            else if (diagFrame ==  95) { vkTab = false; vkW = true; }      // ora in FREE: WASD = fly camera
+            else if (diagFrame == 100) { vkW = false; vkS = true; vkA = true; vkD = true; }
+            else if (diagFrame == 104) { vkS = vkA = vkD = false; vkTab = true; }
+            else if (diagFrame == 110) vkTab = false;                      // di nuovo in FOLLOW
+            accel = accel || vkW;  brake = brake || vkS;
+            turnLeft = turnLeft || vkA;  turnRight = turnRight || vkD;
+            handbrake = handbrake || vkBrk;
+        }
 
         // Fisica
         float engineForce = 0.0f;
@@ -375,13 +431,13 @@ int main(void)
         carPos.x += forward.x * carSpeed * dt;
         carPos.z += forward.z * carSpeed * dt;
 
-        // ===== SOLE =====
-        sunElev -= 0.012f * dt;
-        if (sunElev < -0.30f) sunElev = 0.45f;
-        sunAzim += 0.02f * dt;
+        // ===== SOLE: ciclo lento (giorno -> tramonto), mai buio totale =====
+        sunElev -= 0.0022f * dt;      // ~7 min da giorno a alba bassa, poi riciclo
+        if (sunElev < -0.06f) sunElev = 0.50f;   // salta il buio notturno
+        sunAzim += 0.008f * dt;
         Vector3 sunDir = { cosf(sunElev)*cosf(sunAzim), sinf(sunElev), cosf(sunElev)*sinf(sunAzim) };
         float warm = 1.0f - Clamp(sunElev/0.30f, 0.0f, 1.0f);
-        float dayF = Clamp(sunElev*4.0f + 0.25f, 0.03f, 1.0f);
+        float dayF = Clamp(sunElev*4.0f + 0.45f, 0.25f, 1.0f);  // fondo più alto: niente nero
         Vector3 sunCol = { 1.0f, 0.85f - 0.45f*warm, 0.60f - 0.50f*warm };
         sunCol.x *= dayF; sunCol.y *= dayF; sunCol.z *= dayF;
 
@@ -450,10 +506,13 @@ int main(void)
         camU = Vector3CrossProduct(camR, camF);
 
         // ===== MODEL TRANSFORM =====
+        // Ordine corretto: trasla al centro -> ruota -> trasla a posizione mondo
+        // In row-major (raylib): M = translateCar * rotateCar * translateCenter
         Matrix translateCenter = MatrixTranslate(-modelCenter.x, -modelCenter.y, -modelCenter.z);
         Matrix rotateCar = MatrixRotateY(carYaw);
         Matrix translateCar = MatrixTranslate(carPos.x, carPos.y, carPos.z);
-        model.transform = MatrixMultiply(MatrixMultiply(translateCenter, rotateCar), translateCar);
+        Matrix tmp = MatrixMultiply(rotateCar, translateCenter);
+        model.transform = MatrixMultiply(translateCar, tmp);
 
         // Skybox segue la camera (centrato su cam.position)
         skybox.transform = MatrixTranslate(cam.position.x, cam.position.y, cam.position.z);
@@ -466,12 +525,15 @@ int main(void)
             BeginMode3D(cam);
 
                 // 1. SKYBOX (disegnata PRIMA, depth mask OFF per stare dietro a tutto)
+                // Skybox sphere con normali invertite: serve cullare le front face (esterno sfera)
                 rlDisableDepthMask();
+                rlSetCullFace(RL_CULL_FACE_FRONT);
                 BeginShaderMode(skyShader);
                     SetShaderValue(skyShader, locSkyCam, &cam.position, SHADER_UNIFORM_VEC3);
                     SetShaderValue(skyShader, locSkySun, &sunDir, SHADER_UNIFORM_VEC3);
                     DrawModel(skybox, (Vector3){0,0,0}, 1.0f, WHITE);
                 EndShaderMode();
+                rlSetCullFace(RL_CULL_FACE_BACK);
                 rlEnableDepthMask();
 
                 // 2. STRADA + AUTO
@@ -482,9 +544,11 @@ int main(void)
 
                 // ---- Strada (segue l'auto su X/Z, Y=-0.05) ----
                 float one = 1.0f, zero = 0.0f;
+                int locGround = GetShaderLocation(shader, "uGroundPos");
                 SetShaderValue(shader, locIsRoad, &one, SHADER_UNIFORM_FLOAT);
                 SetShaderValue(shader, locIsBody, &zero, SHADER_UNIFORM_FLOAT);
-                float roadBase[4] = { 0.10f, 0.10f, 0.11f, 1.0f };
+                SetShaderValue(shader, locGround, &carPos, SHADER_UNIFORM_VEC3);
+                float roadBase[4] = { 0.22f, 0.20f, 0.18f, 1.0f };  // asfalto caldo (giallogiallo, non bluastro)
                 float roadMetal = 0.0f, roadRough = 0.9f, roadCC = 0.0f, roadCCR = 0.0f;
                 float roadEm[3] = { 0,0,0 }; float roadEmStr = 1.0f;
                 SetShaderValue(shader, locBaseCol, roadBase, SHADER_UNIFORM_VEC4);
@@ -494,6 +558,8 @@ int main(void)
                 SetShaderValue(shader, locCCR, &roadCCR, SHADER_UNIFORM_FLOAT);
                 SetShaderValue(shader, locEm, roadEm, SHADER_UNIFORM_VEC3);
                 SetShaderValue(shader, locEmStr, &roadEmStr, SHADER_UNIFORM_FLOAT);
+                // La strada usa la texture bianca di fallback
+                SetShaderValueTexture(shader, GetShaderLocation(shader, "texture0"), whiteTex);
                 DrawModel(road, (Vector3){carPos.x, -0.05f, carPos.z}, 1.0f, WHITE);
 
                 // ---- Auto ----
@@ -518,17 +584,20 @@ int main(void)
                     SetShaderValue(shader, locEm, em, SHADER_UNIFORM_VEC3);
                     SetShaderValue(shader, locEmStr, &g->emStrength, SHADER_UNIFORM_FLOAT);
 
-                    // Bind texture se presente
+                    // Bind texture: usa texture albedo se presente, altrimenti bianca (1,1,1)
                     int texIdx = GTEX[mi].texAlbedo;
+                    int texLoc = GetShaderLocation(shader, "texture0");
                     if (texIdx >= 0 && texIdx < 18 && textures[texIdx].id > 0) {
-                        SetShaderValueTexture(shader, GetShaderLocation(shader, "texture0"), textures[texIdx]);
+                        SetShaderValueTexture(shader, texLoc, textures[texIdx]);
+                    } else {
+                        SetShaderValueTexture(shader, texLoc, whiteTex);
                     }
 
                     DrawMesh(model.meshes[i], model.materials[mi], model.transform);
                 }
-                // Pass 2: vetri (trasparenti) - abilita blending via raylib
-                rlEnableDepthMask();
+                // Pass 2: vetri (trasparenti) - abilita blending
                 rlSetBlendMode(BLEND_ALPHA);
+                rlDisableDepthMask();  // depth write OFF per trasparenze (solo read)
                 for (int i = 0; i < model.meshCount; i++) {
                     int mi = model.meshMaterial[i];
                     if (mi < 0 || mi >= NMAT_GLB || !GLBMAT[mi].blend) continue;
@@ -546,14 +615,17 @@ int main(void)
                     SetShaderValue(shader, locEmStr, &g->emStrength, SHADER_UNIFORM_FLOAT);
 
                     int texIdx = GTEX[mi].texAlbedo;
+                    int texLoc = GetShaderLocation(shader, "texture0");
                     if (texIdx >= 0 && texIdx < 18 && textures[texIdx].id > 0) {
-                        SetShaderValueTexture(shader, GetShaderLocation(shader, "texture0"), textures[texIdx]);
+                        SetShaderValueTexture(shader, texLoc, textures[texIdx]);
+                    } else {
+                        SetShaderValueTexture(shader, texLoc, whiteTex);
                     }
 
                     DrawMesh(model.meshes[i], model.materials[mi], model.transform);
                 }
-                rlSetBlendMode(BLEND_ALPHA); // reset to default
-                rlDisableDepthMask();
+                rlSetBlendMode(BLEND_ALPHA);  // ripristina default
+                rlEnableDepthMask();          // riabilita depth write per prossimi frame
 
             EndMode3D();
 
@@ -569,6 +641,36 @@ int main(void)
             DrawText(TextFormat("Vernice: %d  Sole: %.1f deg", paintIdx+1, sunElev*RAD2DEG), hudX, hudY, 15, BLACK);
             DrawFPS(GetScreenWidth()-90, 10);
         EndDrawing();
+
+        // ---- DIAG: log stato + screenshot + sample pixel + errori GL ----
+        if (diagMode) {
+            diagFrame++;
+            // Load screen image per sample pixel
+            Image scr = LoadImageFromScreen();
+            Color cC  = (scr.data) ? GetImageColor(scr, 640, 360) : (Color){0,0,0,255};
+            Color cTL = (scr.data) ? GetImageColor(scr, 640, 80)   : (Color){0,0,0,255};
+            Color cBL = (scr.data) ? GetImageColor(scr, 100, 600)  : (Color){0,0,0,255};
+            if (scr.data) UnloadImage(scr);
+            float nans = (isnan(carPos.x)||isnan(carPos.y)||isnan(carPos.z)||
+                          isnan(cam.position.x)||isnan(cam.position.y)||isnan(cam.position.z)||
+                          isnan(carSpeed)||isnan(carYaw)) ? 1.0f : 0.0f;
+            if (diagLog) {
+                fprintf(diagLog, "f=%d camMode=%d cam=(%.2f,%.2f,%.2f) car=(%.2f,%.2f,%.2f) spd=%.2f yaw=%.2f sunElev=%.3f sunAzim=%.3f dayF=%.3f NaN=%s "
+                        "pxCenter=%02X%02X%02X pxSky=%02X%02X%02X pxGround=%02X%02X%02X\n",
+                        diagFrame, camMode,
+                        cam.position.x, cam.position.y, cam.position.z,
+                        carPos.x, carPos.y, carPos.z, carSpeed, carYaw, sunElev, sunAzim, dayF, nans? "YES":"no",
+                        cC.r, cC.g, cC.b, cTL.r, cTL.g, cTL.b, cBL.r, cBL.g, cBL.b);
+            }
+            // Screenshot a intervalli + frame chiave (primo, dopo 1s, 3s, 6s, 12s)
+            if (diagFrame == 1 || diagFrame % 60 == 0 || diagFrame == 719) {
+                char shot[64];
+                snprintf(shot, sizeof(shot), "diag_frame_%04d.png", diagFrame);
+                TakeScreenshot(shot);
+                if (diagLog) fprintf(diagLog, "SHOT %s\n", shot);
+            }
+            if (diagFrame >= 480) break;  // 8 secondi di guida automatica (W 300 + curve 180)
+        }
     }
 
     for (int i = 0; i < 18; i++) if (textures[i].id) UnloadTexture(textures[i]);
