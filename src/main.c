@@ -8,7 +8,6 @@
 #include <stdio.h>
 #include <math.h>
 #include <stdlib.h>
-#include <string.h>
 
 #include "matdata.h"
 #include "mattex.h"
@@ -232,14 +231,8 @@ static const char* FindAssetsPath(const char* subpath) {
     return subpath;
 }
 
-int main(int argc, char** argv)
+int main(void)
 {
-    // ---- Modalita' diagnostica: scenario fedele (tap WASD + TAB tra le 3 camere) ----
-    bool diagMode = (argc > 1) && (strstr(argv[1], "diag") != 0);
-    FILE* diagLog = diagMode ? fopen("diag.log", "w") : NULL;
-    int diagFrame = 0;
-    bool vkW = false, vkS = false, vkA = false, vkD = false, vkBrk = false, vkTab = false;
-
     // Messaggio versione all'avvio
     printf("========================================\n");
     printf("%s v%s\n", PROJECT_NAME, PROJECT_VERSION);
@@ -358,9 +351,8 @@ int main(int argc, char** argv)
         if (dt > 1.0f/30.0f) dt = 1.0f/30.0f;
 
         // ===== INPUT =====
-        if (IsKeyPressed(KEY_TAB) || (diagMode && vkTab)) {
+        if (IsKeyPressed(KEY_TAB)) {
             camMode = (camMode + 1) % 3;
-            if (diagLog) fprintf(diagLog, "TAB f=%d -> camMode=%d\n", diagFrame, camMode);
         }
 
         // Reset follow camera SOLO quando si ENTRA in FOLLOW mode
@@ -384,26 +376,6 @@ int main(int argc, char** argv)
         bool turnRight = IsKeyDown(KEY_D) || IsKeyDown(KEY_RIGHT);
         handbrake = IsKeyDown(KEY_SPACE);
 
-        // DIAG: tap virtuali (W per 2 frame, poi S, A, D, TAB su ogni camera)
-        if (diagMode) {
-            if      (diagFrame ==  30) vkW   = true;
-            else if (diagFrame ==  32) { vkW = false; vkS   = true; }
-            else if (diagFrame ==  34) { vkS = false; vkA   = true; }
-            else if (diagFrame ==  36) { vkA = false; vkD   = true; }
-            else if (diagFrame ==  40) vkD = false;
-            else if (diagFrame ==  60) vkTab = true;
-            else if (diagFrame ==  65) { vkTab = false; vkW = true; }      // ora in ORBITAL
-            else if (diagFrame ==  67) { vkW = false; vkS   = true; }
-            else if (diagFrame ==  70) vkS = false;
-            else if (diagFrame ==  90) vkTab = true;
-            else if (diagFrame ==  95) { vkTab = false; vkW = true; }      // ora in FREE: WASD = fly camera
-            else if (diagFrame == 100) { vkW = false; vkS = true; vkA = true; vkD = true; }
-            else if (diagFrame == 104) { vkS = vkA = vkD = false; vkTab = true; }
-            else if (diagFrame == 110) vkTab = false;                      // di nuovo in FOLLOW
-            accel = accel || vkW;  brake = brake || vkS;
-            turnLeft = turnLeft || vkA;  turnRight = turnRight || vkD;
-            handbrake = handbrake || vkBrk;
-        }
 
         // Fisica
         float engineForce = 0.0f;
@@ -642,35 +614,6 @@ int main(int argc, char** argv)
             DrawFPS(GetScreenWidth()-90, 10);
         EndDrawing();
 
-        // ---- DIAG: log stato + screenshot + sample pixel + errori GL ----
-        if (diagMode) {
-            diagFrame++;
-            // Load screen image per sample pixel
-            Image scr = LoadImageFromScreen();
-            Color cC  = (scr.data) ? GetImageColor(scr, 640, 360) : (Color){0,0,0,255};
-            Color cTL = (scr.data) ? GetImageColor(scr, 640, 80)   : (Color){0,0,0,255};
-            Color cBL = (scr.data) ? GetImageColor(scr, 100, 600)  : (Color){0,0,0,255};
-            if (scr.data) UnloadImage(scr);
-            float nans = (isnan(carPos.x)||isnan(carPos.y)||isnan(carPos.z)||
-                          isnan(cam.position.x)||isnan(cam.position.y)||isnan(cam.position.z)||
-                          isnan(carSpeed)||isnan(carYaw)) ? 1.0f : 0.0f;
-            if (diagLog) {
-                fprintf(diagLog, "f=%d camMode=%d cam=(%.2f,%.2f,%.2f) car=(%.2f,%.2f,%.2f) spd=%.2f yaw=%.2f sunElev=%.3f sunAzim=%.3f dayF=%.3f NaN=%s "
-                        "pxCenter=%02X%02X%02X pxSky=%02X%02X%02X pxGround=%02X%02X%02X\n",
-                        diagFrame, camMode,
-                        cam.position.x, cam.position.y, cam.position.z,
-                        carPos.x, carPos.y, carPos.z, carSpeed, carYaw, sunElev, sunAzim, dayF, nans? "YES":"no",
-                        cC.r, cC.g, cC.b, cTL.r, cTL.g, cTL.b, cBL.r, cBL.g, cBL.b);
-            }
-            // Screenshot a intervalli + frame chiave (primo, dopo 1s, 3s, 6s, 12s)
-            if (diagFrame == 1 || diagFrame % 60 == 0 || diagFrame == 719) {
-                char shot[64];
-                snprintf(shot, sizeof(shot), "diag_frame_%04d.png", diagFrame);
-                TakeScreenshot(shot);
-                if (diagLog) fprintf(diagLog, "SHOT %s\n", shot);
-            }
-            if (diagFrame >= 480) break;  // 8 secondi di guida automatica (W 300 + curve 180)
-        }
     }
 
     for (int i = 0; i < 18; i++) if (textures[i].id) UnloadTexture(textures[i]);
